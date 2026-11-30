@@ -20,6 +20,7 @@ class NetworkStatus(enum.Enum):
 
     NIC_DOWN = "nic-down"
     NIC_UP = "nic-up"
+    QUERY = "query"
 
 
 def read_state(state_file: str) -> dict:
@@ -108,17 +109,17 @@ def write_failure_count(state_file: str, failure_count: int) -> bool:
     return write_state(state_file, failure_count, state["alert_sent"], state["success_count"])
 
 
-def _send_status(socket_path: str, status: NetworkStatus) -> bool:
-    """Send a network status message through the Unix socket.
+def _exchange(socket_path: str, status: NetworkStatus) -> dict | None:
+    """Send a status message to the receiver and return its parsed reply.
 
     Args:
         socket_path: Path to the Unix socket, relative to SNAP_DATA.
-        status: The network status to report.
+        status: The network status to report or query.
 
     Returns:
-        bool: True if the receiver accepted the message. False if it could not be
-        delivered or the receiver answered with an error (for example an older receiver
-        that does not know nic-up), so that the caller can try again later.
+        The parsed reply, or None when the message could not be delivered or the
+        receiver answered with an error (for example an older receiver that does
+        not know a status), so that the caller can try again later.
     """
     socket_path = os.path.join(os.environ["SNAP_DATA"], socket_path)
     logging.info(f"Sending {status.value} signal via Unix socket at {socket_path}...")
@@ -143,13 +144,13 @@ def _send_status(socket_path: str, status: NetworkStatus) -> bool:
             response_data = json.loads(response)
             if response_data.get("status") == "error":
                 logging.error(f"Error from server: {response_data.get('message')}")
-                return False
-        return True
+                return None
+        return response_data
     except socket.error as e:
         logging.error(f"Socket error: {e}")
     except Exception as e:
         logging.error(f"Error sending alert signal: {e}")
-    return False
+    return None
 
 
 def send_nic_down_alert(socket_path: str) -> bool:
@@ -161,7 +162,7 @@ def send_nic_down_alert(socket_path: str) -> bool:
     Returns:
         bool: True if the signal was delivered, False otherwise.
     """
-    return _send_status(socket_path, NetworkStatus.NIC_DOWN)
+    return _exchange(socket_path, NetworkStatus.NIC_DOWN) is not None
 
 
 def send_nic_up_alert(socket_path: str) -> bool:
@@ -173,7 +174,21 @@ def send_nic_up_alert(socket_path: str) -> bool:
     Returns:
         bool: True if the signal was delivered, False otherwise.
     """
-    return _send_status(socket_path, NetworkStatus.NIC_UP)
+    return _exchange(socket_path, NetworkStatus.NIC_UP) is not None
+
+
+def query_receiver(socket_path: str) -> dict | None:
+    """Ask the receiver about its fencing record.
+
+    Args:
+        socket_path: Path to the Unix socket.
+
+    Returns:
+        The receiver's reply with ``evacuation_recorded`` and ``recovery_requested``,
+        or None when it cannot be asked (receiver down, or an older receiver that
+        does not know queries).
+    """
+    return _exchange(socket_path, NetworkStatus.QUERY)
 
 
 def _any_server_unreachable(servers: list[str]) -> bool:
@@ -249,6 +264,14 @@ def _on_success(state: dict, socket_path: str | None, monitoring_samples: int) -
     success_count = state["success_count"]
     if state["failure_count"] > 0:
         logging.info("Network is reachable. Resetting failure count.")
+
+    if not alert_sent and socket_path:
+        record = query_receiver(socket_path)
+        if record and record.get("evacuation_recorded") and not record.get("recovery_requested"):
+            logging.info(
+                "Receiver holds an un-recovered evacuation record; arming the recovery nic-up"
+            )
+            alert_sent = True
 
     if alert_sent:
         success_count += 1

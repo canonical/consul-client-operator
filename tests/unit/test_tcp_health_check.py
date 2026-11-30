@@ -11,6 +11,7 @@ import pytest
 
 from tcp_health_check import (
     NetworkStatus,
+    query_receiver,
     read_state,
     send_nic_down_alert,
     send_nic_up_alert,
@@ -626,3 +627,149 @@ class TestStateFile:
             assert write_state(str(state), 1, False) is False
 
         assert read_state(str(state))["alert_sent"] is True
+
+
+class TestReconcile:
+    """A lost alert_sent flag is re-armed from the receiver's fencing record."""
+
+    SERVERS = ["10.0.0.1:8301"]
+    SOCKET = "hypervisor/shutdown.sock"
+
+    @staticmethod
+    def _reachable():
+        conn = MagicMock()
+        conn.__enter__ = MagicMock()
+        conn.__exit__ = MagicMock()
+        return conn
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_up_alert", return_value=True)
+    @patch("tcp_health_check.socket.create_connection")
+    def test_failed_write_is_reconciled_and_nic_up_is_sent(
+        self, mock_conn, mock_up, mock_query, tmp_path
+    ):
+        """The nic-down landed but the state write failed: recovery still happens."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, False, 0)
+        mock_query.return_value = {
+            "status": "success",
+            "evacuation_recorded": True,
+            "recovery_requested": False,
+        }
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_query.assert_called_once_with(self.SOCKET)
+        mock_up.assert_called_once_with(self.SOCKET)
+        assert read_state(state) == {"failure_count": 0, "alert_sent": False, "success_count": 0}
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_up_alert")
+    @patch("tcp_health_check.socket.create_connection")
+    def test_no_record_does_not_arm_the_flag(self, mock_conn, mock_up, mock_query, tmp_path):
+        """A receiver without an evacuation record must not trigger a nic-up."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, False, 0)
+        mock_query.return_value = {
+            "status": "success",
+            "evacuation_recorded": False,
+            "recovery_requested": False,
+        }
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_up.assert_not_called()
+        assert read_state(state)["alert_sent"] is False
+
+    @patch("tcp_health_check.query_receiver", return_value=None)
+    @patch("tcp_health_check.send_nic_up_alert")
+    @patch("tcp_health_check.socket.create_connection")
+    def test_unreachable_receiver_does_not_arm_the_flag(
+        self, mock_conn, mock_up, mock_query, tmp_path
+    ):
+        """A receiver that cannot be asked leaves the behaviour unchanged."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, False, 0)
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_up.assert_not_called()
+        assert read_state(state)["alert_sent"] is False
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_up_alert")
+    @patch("tcp_health_check.socket.create_connection")
+    def test_old_receiver_error_reply_does_not_arm_the_flag(
+        self, mock_conn, mock_up, mock_query, tmp_path
+    ):
+        """An older receiver rejects queries: behave exactly as before."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, False, 0)
+        mock_query.return_value = None
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_up.assert_not_called()
+        assert read_state(state)["alert_sent"] is False
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_up_alert")
+    @patch("tcp_health_check.socket.create_connection")
+    def test_recovering_record_is_left_alone(self, mock_conn, mock_up, mock_query, tmp_path):
+        """A record already being recovered must not be armed a second time."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, False, 0)
+        mock_query.return_value = {
+            "status": "success",
+            "evacuation_recorded": True,
+            "recovery_requested": True,
+        }
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_up.assert_not_called()
+        assert read_state(state)["alert_sent"] is False
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_up_alert", return_value=True)
+    @patch("tcp_health_check.socket.create_connection")
+    def test_armed_flag_skips_the_query(self, mock_conn, mock_up, mock_query, tmp_path):
+        """The normal armed flow never queries the receiver."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, True, 0)
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_query.assert_not_called()
+        mock_up.assert_called_once_with(self.SOCKET)
+
+    @patch("tcp_health_check.socket.socket")
+    @patch("tcp_health_check.time.time")
+    @patch.dict("os.environ", {"SNAP_DATA": "/snap/data"})
+    def test_query_receiver_parses_the_reply(self, mock_time, mock_socket_class):
+        """query_receiver returns the receiver's parsed record."""
+        mock_time.return_value = 1234567890.123
+        mock_sock = MagicMock()
+        mock_socket_class.return_value.__enter__.return_value = mock_sock
+        mock_sock.recv.return_value = json.dumps(
+            {
+                "status": "success",
+                "evacuation_recorded": True,
+                "recovery_requested": False,
+                "fencing_completed": True,
+            }
+        ).encode()
+
+        record = query_receiver(self.SOCKET)
+
+        sent = json.loads(mock_sock.sendall.call_args[0][0].decode())
+        assert sent["status"] == "query"
+        assert record["evacuation_recorded"] is True
+        assert record["recovery_requested"] is False
+        assert record["fencing_completed"] is True
