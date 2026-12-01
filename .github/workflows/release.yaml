@@ -9,6 +9,7 @@ on:
 jobs:
   release:
     name: Release Charm and Libraries
+    if: github.ref == 'refs/heads/main'
     permissions:
       actions: read
       contents: write
@@ -18,5 +19,5 @@ jobs:
       CHARMHUB_TOKEN: ${{ secrets.CHARMHUB_TOKEN }}
     with:
       provider: machine
-      default-track: "1.19"
+      default-track: "2.1"
       charmcraft-channel: "4.x/stable"

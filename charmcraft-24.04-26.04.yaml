@@ -61,7 +61,7 @@ config:
     snap-channel:
       description: |
         consul-client snap channel version to install
-      default: "1.19/edge"
+      default: "2.1/stable"
       type: string
     serf-lan-port:
       description: |
