@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from juju.errors import JujuUnitError
 from pytest_operator.plugin import OpsTest
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,32 @@ async def test_build_and_deploy(ops_test: OpsTest):
     await ops_test.juju("deploy", PRINCIPAL_CHARM, "--base", CHARM_BASE, check=True)
     await ops_test.model.deploy(charm, application_name=APP_NAME, base=CHARM_BASE, num_units=0)
     await ops_test.model.integrate(APP_NAME, PRINCIPAL_CHARM)
-    await ops_test.model.wait_for_idle(apps=[APP_NAME], status="blocked", timeout=1000)
+    try:
+        await ops_test.model.wait_for_idle(apps=[APP_NAME], status="blocked", timeout=1000)
+    except (JujuUnitError, TimeoutError):
+        _, stdout, stderr = await ops_test.run(
+            "timeout", "30s", "juju", "debug-log", "--include", f"{APP_NAME}/0", "--limit", "100"
+        )
+        logger.error("Consul client hook logs:\n%s", stdout or stderr)
+
+        _, stdout, stderr = await ops_test.run(
+            "timeout",
+            "30s",
+            "juju",
+            "ssh",
+            f"{PRINCIPAL_CHARM}/0",
+            "--",
+            "sudo",
+            "-n",
+            "journalctl",
+            "-u",
+            "snapd",
+            "--no-pager",
+            "-n",
+            "100",
+        )
+        logger.error("Snapd logs from the principal:\n%s", stdout or stderr)
+        raise
 
 
 @pytest.mark.abort_on_fail
